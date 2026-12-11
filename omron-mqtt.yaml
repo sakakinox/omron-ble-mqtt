@@ -1,4 +1,4 @@
-# AtomS3 Lite + Omron BLE → MQTT v10
+# AtomS3 Lite + Omron BLE → MQTT v11
 # Requires the existing secrets.yaml; no passwords are stored here.
 substitutions:
   omron_primary_mac: !secret omron_primary_mac
@@ -6,7 +6,7 @@ substitutions:
 
 esphome:
   name: omron-atoms3
-  comment: "Omron shared MQTT receiver v10"
+  comment: "Omron shared MQTT receiver v11"
 
 esp32:
   board: esp32-s3-devkitc-1
@@ -63,6 +63,13 @@ binary_sensor:
         - lambda: |-
             id(button_pressed_at) = millis();
             id(status_requested) = true;
+            id(per_sensor_display) = id(receiver_wifi).is_connected() &&
+                id(receiver_mqtt).is_connected();
+            id(display_sensor_count) = 2;
+            const auto &known = id(enrolled_macs);
+            for (unsigned i = 0; i < known.size(); ++i) {
+              if (known[i] != 0) id(display_sensor_count) = i + 3;
+            }
 
 globals:
   - id: boot_status_window
@@ -77,6 +84,22 @@ globals:
     type: bool
     restore_value: no
     initial_value: 'false'
+  - id: per_sensor_display
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: display_sensor_count
+    type: uint8_t
+    restore_value: no
+    initial_value: '2'
+  - id: sensor_last_sent
+    type: 'std::array<uint32_t, 10>'
+    restore_value: no
+    initial_value: '{0, 0, 0, 0, 0, 0, 0, 0, 0, 0}'
+  - id: sensor_sent_mask
+    type: uint16_t
+    restore_value: no
+    initial_value: '0'
   - id: last_sensor_publish
     type: uint32_t
     restore_value: no
@@ -99,26 +122,42 @@ interval:
           if (id(boot_status_window) && now >= 60000U) {
             id(boot_status_window) = false;
           }
-          if (id(status_requested) && now - id(button_pressed_at) >= 5000U) {
+          const uint32_t elapsed = now - id(button_pressed_at);
+          const uint32_t duration = id(per_sensor_display)
+              ? uint32_t(id(display_sensor_count)) * 1000U : 5000U;
+          if (id(status_requested) && elapsed >= duration) {
             id(status_requested) = false;
           }
-          if (!id(boot_status_window) && !id(status_requested)) {
-            if (previous >= 0) {
-              auto call = id(status_led).turn_off();
-              call.set_transition_length(0);
-              call.perform();
-              previous = -1;
-            }
-            return;
-          }
 
-          const bool recent = id(has_sensor_publish) &&
-              now - id(last_sensor_publish) < 180000U;
-          // 0 blue: Wi-Fi; 1 orange: MQTT; 2 purple: no recent measurement; 3 green: measurement sent.
-          const int status = !id(receiver_wifi).is_connected() ? 0 :
-              !id(receiver_mqtt).is_connected() ? 1 : recent ? 3 : 2;
+          // Off=-1; Wi-Fi=blue; MQTT=orange; no recent send=purple; recent send=green.
+          int status = -1;
+          if (id(boot_status_window) || id(status_requested)) {
+            if (!id(receiver_wifi).is_connected()) {
+              status = 0;
+            } else if (!id(receiver_mqtt).is_connected()) {
+              status = 1;
+            } else if (id(status_requested) && id(per_sensor_display)) {
+              // One second per sensor: 700 ms color and 300 ms dark.
+              const unsigned index = elapsed / 1000U;
+              if (elapsed % 1000U < 700U) {
+                const bool recent = (id(sensor_sent_mask) & (1U << index)) &&
+                    now - id(sensor_last_sent)[index] < 180000U;
+                status = recent ? 3 : 2;
+              }
+            } else {
+              const bool recent = id(has_sensor_publish) &&
+                  now - id(last_sensor_publish) < 180000U;
+              status = recent ? 3 : 2;
+            }
+          }
           if (status == previous) return;
           previous = status;
+          if (status < 0) {
+            auto call = id(status_led).turn_off();
+            call.set_transition_length(0);
+            call.perform();
+            return;
+          }
           static const float rgb[4][3] = {
             {0.00f, 0.15f, 1.00f}, {1.00f, 0.30f, 0.00f},
             {0.60f, 0.00f, 1.00f}, {0.00f, 1.00f, 0.00f},
@@ -147,7 +186,14 @@ esp32_ble_tracker:
               address = (address << 4) | digit;
             }
             const bool managed_by_aoi = macid == "${omron_primary_mac}";
-            const bool monitored = macid == "${omron_secondary_mac}";
+            const bool eb = macid == "${omron_secondary_mac}";
+            int sensor_index = managed_by_aoi ? 0 : eb ? 1 : -1;
+            int empty_index = -1;
+            auto &known = id(enrolled_macs);
+            for (unsigned i = 0; i < known.size(); ++i) {
+              if (known[i] == address && address != 0) sensor_index = int(i) + 2;
+              if (known[i] == 0 && empty_index < 0) empty_index = int(i);
+            }
             for (const auto &m : x.get_manufacturer_datas()) {
               if (m.uuid != decltype(m.uuid)::from_uint16(0x02D5)) continue;
               const auto &d = m.data;
@@ -174,6 +220,7 @@ esp32_ble_tracker:
                   obj["length"] = d.size();
                   obj["type"] = d.empty() ? -1 : int(d[0]);
                   obj["result"] = result;
+                  if (sensor_index >= 0) obj["slot"] = sensor_index + 1;
                 }, 0, false)) {
                   entry->address = address;
                   entry->last = t;
@@ -185,49 +232,21 @@ esp32_ble_tracker:
                 continue;
               }
 
-              if (!managed_by_aoi && !monitored) {
-                auto &known = id(enrolled_macs);
-                bool found = false;
-                for (const auto known_address : known) {
-                  if (known_address == address) found = true;
+              if (sensor_index < 0) {
+                if (empty_index < 0) {
+                  diagnose("registration_slots_full");
+                  return;
                 }
-                if (!found) {
-                  bool added = false;
-                  for (auto &known_address : known) {
-                    if (known_address == 0) {
-                      known_address = address;
-                      added = true;
-                      break;
-                    }
-                  }
-                  if (!added) {
-                    diagnose("registration_slots_full");
-                    return;
-                  }
-                }
+                known[empty_index] = address;
+                sensor_index = empty_index + 2;
               }
-
               struct Slot {
-                uint64_t address = 0;
                 bool announced = false;
                 bool sent = false;
                 uint32_t last = 0;
               };
               static Slot slots[10];  // two known devices plus eight newly enrolled
-              Slot *slot = nullptr;
-              Slot *free_slot = nullptr;
-              for (auto &entry : slots) {
-                if (entry.address == address) slot = &entry;
-                if (entry.address == 0 && free_slot == nullptr) free_slot = &entry;
-              }
-              if (slot == nullptr) {
-                if (!free_slot) {
-                  diagnose("registration_slots_full");
-                  return;
-                }
-                slot = free_slot;
-                slot->address = address;
-              }
+              Slot *slot = &slots[sensor_index];
               const uint32_t now = millis();
               if (slot->sent && now - slot->last < 15000U) return;
 
@@ -290,6 +309,8 @@ esp32_ble_tracker:
                 slot->sent = true;
                 id(last_sensor_publish) = now;
                 id(has_sensor_publish) = true;
+                id(sensor_last_sent)[sensor_index] = now;
+                id(sensor_sent_mask) |= uint16_t(1U << sensor_index);
                 ESP_LOGI("omron", "%s RSSI=%d -> %s", mac.c_str(), x.get_rssi(), state.c_str());
                 diagnose("state_sent");
               } else {
