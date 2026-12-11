@@ -1,0 +1,299 @@
+# AtomS3 Lite + Omron BLE → MQTT v10
+# Requires the existing secrets.yaml; no passwords are stored here.
+substitutions:
+  omron_primary_mac: !secret omron_primary_mac
+  omron_secondary_mac: !secret omron_secondary_mac
+
+esphome:
+  name: omron-atoms3
+  comment: "Omron shared MQTT receiver v10"
+
+esp32:
+  board: esp32-s3-devkitc-1
+  flash_size: 8MB
+  framework:
+    type: esp-idf
+
+logger:
+  hardware_uart: USB_SERIAL_JTAG
+  level: INFO
+
+wifi:
+  id: receiver_wifi
+  ssid: !secret omron_wifi_ssid
+  password: !secret omron_wifi_password
+
+mqtt:
+  id: receiver_mqtt
+  broker: !secret omron_mqtt_broker
+  username: omron
+  password: !secret omron_mqtt_password
+  topic_prefix: omron/atoms3
+  discovery: false
+  discover_ip: false
+  log_topic: null
+
+light:
+  - platform: esp32_rmt_led_strip
+    id: status_led
+    pin: GPIO35
+    rgb_order: GRB
+    chipset: WS2812
+    num_leds: 1
+    internal: true
+    restore_mode: ALWAYS_OFF
+    default_transition_length: 0s
+    gamma_correct: 1.0
+
+binary_sensor:
+  - platform: gpio
+    id: status_button
+    internal: true
+    pin:
+      number: GPIO41
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    filters:
+      - delayed_on: 20ms
+      - delayed_off: 20ms
+    on_press:
+      then:
+        - lambda: |-
+            id(button_pressed_at) = millis();
+            id(status_requested) = true;
+
+globals:
+  - id: boot_status_window
+    type: bool
+    restore_value: no
+    initial_value: 'true'
+  - id: button_pressed_at
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: status_requested
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: last_sensor_publish
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: has_sensor_publish
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: enrolled_macs
+    type: 'std::array<uint64_t, 8>'
+    restore_value: yes
+    initial_value: '{0, 0, 0, 0, 0, 0, 0, 0}'
+
+interval:
+  - interval: 100ms
+    then:
+      - lambda: |-
+          static int previous = -1;
+          const uint32_t now = millis();
+          if (id(boot_status_window) && now >= 60000U) {
+            id(boot_status_window) = false;
+          }
+          if (id(status_requested) && now - id(button_pressed_at) >= 5000U) {
+            id(status_requested) = false;
+          }
+          if (!id(boot_status_window) && !id(status_requested)) {
+            if (previous >= 0) {
+              auto call = id(status_led).turn_off();
+              call.set_transition_length(0);
+              call.perform();
+              previous = -1;
+            }
+            return;
+          }
+
+          const bool recent = id(has_sensor_publish) &&
+              now - id(last_sensor_publish) < 180000U;
+          // 0 blue: Wi-Fi; 1 orange: MQTT; 2 purple: no recent measurement; 3 green: measurement sent.
+          const int status = !id(receiver_wifi).is_connected() ? 0 :
+              !id(receiver_mqtt).is_connected() ? 1 : recent ? 3 : 2;
+          if (status == previous) return;
+          previous = status;
+          static const float rgb[4][3] = {
+            {0.00f, 0.15f, 1.00f}, {1.00f, 0.30f, 0.00f},
+            {0.60f, 0.00f, 1.00f}, {0.00f, 1.00f, 0.00f},
+          };
+          auto call = id(status_led).turn_on();
+          call.set_brightness(0.07f);
+          call.set_rgb(rgb[status][0], rgb[status][1], rgb[status][2]);
+          call.set_transition_length(0);
+          call.perform();
+
+esp32_ble_tracker:
+  scan_parameters:
+    active: false
+  on_ble_advertise:
+    - then:
+        - lambda: |-
+            if (!id(receiver_mqtt).is_connected()) return;
+            const std::string mac = x.address_str();
+            std::string macid;
+            uint64_t address = 0;
+            for (char c : mac) {
+              if (c == ':') continue;
+              if (c >= 'A' && c <= 'F') c += 'a' - 'A';
+              macid += c;
+              const uint8_t digit = c <= '9' ? c - '0' : c - 'a' + 10;
+              address = (address << 4) | digit;
+            }
+            const bool managed_by_aoi = macid == "${omron_primary_mac}";
+            const bool monitored = macid == "${omron_secondary_mac}";
+            for (const auto &m : x.get_manufacturer_datas()) {
+              if (m.uuid != decltype(m.uuid)::from_uint16(0x02D5)) continue;
+              const auto &d = m.data;
+              const auto diagnose = [&](const char *result) {
+                struct Diagnostic {
+                  uint64_t address = 0;
+                  uint32_t last = 0;
+                  std::string result;
+                };
+                static Diagnostic track[12];
+                Diagnostic *entry = nullptr;
+                Diagnostic *free_slot = nullptr;
+                for (auto &candidate : track) {
+                  if (candidate.address == address) entry = &candidate;
+                  if (candidate.address == 0 && !free_slot) free_slot = &candidate;
+                }
+                if (!entry) entry = free_slot ? free_slot : &track[address % 12];
+                const uint32_t t = millis();
+                if (entry->address == address && entry->result == result &&
+                    t - entry->last < 30000U) return;
+                if (id(receiver_mqtt).publish_json("omron/atoms3/diagnostics", [&](JsonObject obj) {
+                  obj["mac"] = mac;
+                  obj["rssi"] = x.get_rssi();
+                  obj["length"] = d.size();
+                  obj["type"] = d.empty() ? -1 : int(d[0]);
+                  obj["result"] = result;
+                }, 0, false)) {
+                  entry->address = address;
+                  entry->last = t;
+                  entry->result = result;
+                }
+              };
+              if (d.size() != 19 || (d[0] != 0x01 && d[0] != 0x03)) {
+                diagnose("unsupported_frame");
+                continue;
+              }
+
+              if (!managed_by_aoi && !monitored) {
+                auto &known = id(enrolled_macs);
+                bool found = false;
+                for (const auto known_address : known) {
+                  if (known_address == address) found = true;
+                }
+                if (!found) {
+                  bool added = false;
+                  for (auto &known_address : known) {
+                    if (known_address == 0) {
+                      known_address = address;
+                      added = true;
+                      break;
+                    }
+                  }
+                  if (!added) {
+                    diagnose("registration_slots_full");
+                    return;
+                  }
+                }
+              }
+
+              struct Slot {
+                uint64_t address = 0;
+                bool announced = false;
+                bool sent = false;
+                uint32_t last = 0;
+              };
+              static Slot slots[10];  // two known devices plus eight newly enrolled
+              Slot *slot = nullptr;
+              Slot *free_slot = nullptr;
+              for (auto &entry : slots) {
+                if (entry.address == address) slot = &entry;
+                if (entry.address == 0 && free_slot == nullptr) free_slot = &entry;
+              }
+              if (slot == nullptr) {
+                if (!free_slot) {
+                  diagnose("registration_slots_full");
+                  return;
+                }
+                slot = free_slot;
+                slot->address = address;
+              }
+              const uint32_t now = millis();
+              if (slot->sent && now - slot->last < 15000U) return;
+
+              // Same topics and entity IDs as the shared aoi env.py v2.0.
+              const std::string node = "omron_" + macid;
+              const std::string state = "omron/" + node + "/state";
+              static const char *const keys[] = {"temperature_c", "humidity_pct",
+                "illuminance_lx", "pressure_hpa", "noise_db", "etvoc_ppb", "eco2_ppm"};
+              static const char *const names[] = {"温度", "湿度", "照度", "気圧",
+                "騒音", "推定TVOC", "推定CO₂（eCO₂）"};
+              static const char *const units[] = {"°C", "%", "lx", "hPa", "dB", "ppb", "ppm"};
+              static const char *const classes[] = {"temperature", "humidity", "illuminance",
+                "atmospheric_pressure", "sound_pressure", "volatile_organic_compounds_parts",
+                "carbon_dioxide"};
+
+              if (!managed_by_aoi && !slot->announced) {
+                bool ok = true;
+                for (unsigned i = 0; i < 7; ++i) {
+                  const std::string config =
+                      "homeassistant/sensor/" + node + "/" + keys[i] + "/config";
+                  const bool queued = id(receiver_mqtt).publish_json(config, [&](JsonObject obj) {
+                    obj["name"] = names[i];
+                    obj["unique_id"] = node + "_" + keys[i];
+                    obj["state_topic"] = state;
+                    obj["value_template"] = std::string("{{ value_json.") + keys[i] + " }}";
+                    obj["unit_of_measurement"] = units[i];
+                    obj["state_class"] = "measurement";
+                    obj["device_class"] = classes[i];
+                    obj["expire_after"] = 180;
+                    auto dev = obj.createNestedObject("device");
+                    dev.createNestedArray("identifiers").add(node);
+                    dev["name"] = "Omron " + mac;
+                    dev["manufacturer"] = "OMRON";
+                    dev["model"] = "2JCIE-BU01";
+                  }, 1, true);
+                  ok = queued && ok;
+                }
+                if (!ok) {
+                  diagnose("discovery_publish_failed");
+                  return;
+                }
+                slot->announced = true;
+              }
+
+              auto s16 = [&](size_t i) -> int16_t {
+                return static_cast<int16_t>(uint16_t(d[i]) | (uint16_t(d[i + 1]) << 8));
+              };
+              const uint32_t p = uint32_t(d[8]) | (uint32_t(d[9]) << 8) |
+                                 (uint32_t(d[10]) << 16) | (uint32_t(d[11]) << 24);
+              if (id(receiver_mqtt).publish_json(state, [&](JsonObject obj) {
+                obj[keys[0]] = s16(2) / 100.0;
+                obj[keys[1]] = s16(4) / 100.0;
+                obj[keys[2]] = s16(6);
+                obj[keys[3]] = p / 1000.0;
+                obj[keys[4]] = s16(12) / 100.0;
+                obj[keys[5]] = s16(14);
+                obj[keys[6]] = s16(16);
+              }, 0, false)) {
+                slot->last = now;
+                slot->sent = true;
+                id(last_sensor_publish) = now;
+                id(has_sensor_publish) = true;
+                ESP_LOGI("omron", "%s RSSI=%d -> %s", mac.c_str(), x.get_rssi(), state.c_str());
+                diagnose("state_sent");
+              } else {
+                diagnose("state_publish_failed");
+              }
+              return;
+            }

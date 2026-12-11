@@ -1,0 +1,14 @@
+secrets.yaml
+secrets.*.yaml
+!secrets.example.yaml
+.env
+.env.*
+.esphome/
+.venv/
+.pio/
+.pioenvs/
+__pycache__/
+.DS_Store
+*.bin
+*.elf
+*.map
